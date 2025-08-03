@@ -1,5 +1,5 @@
 import { installAtPolyfill } from './polyfills';
-import { App, Modal, TFile, Plugin, Editor, MarkdownView, WorkspaceLeaf, FileView } from 'obsidian';
+import { App, Modal, TFile, Plugin, Editor, MarkdownView, WorkspaceLeaf, FileView, Notice } from 'obsidian';
 import { SupernotePluginSettings, SupernoteSettingTab, DEFAULT_SETTINGS } from './settings';
 import { SupernoteX, fetchMirrorFrame } from 'supernote-typescript';
 import { DownloadListModal, UploadListModal } from './FileListModal';
@@ -7,6 +7,8 @@ import { jsPDF } from 'jspdf';
 import { SupernoteWorkerMessage, SupernoteWorkerResponse } from './myworker.worker';
 import Worker from 'myworker.worker';
 import { replaceTextWithCustomDictionary } from './customDictionary';
+import { LLMService } from './llm/llmService';
+import { TranscriptionModal, BatchTranscriptionModal } from './transcriptionModal';
 
 function generateTimestamp(): string {
 	const date = new Date();
@@ -140,10 +142,20 @@ export class ImageConverter {
 class VaultWriter {
 	app: App;
 	settings: SupernotePluginSettings;
+	private llmService: LLMService;
 
 	constructor(app: App, settings: SupernotePluginSettings) {
 		this.app = app;
 		this.settings = settings;
+		this.llmService = new LLMService(settings);
+	}
+	
+	/**
+	 * Update the LLM service when settings change
+	 */
+	updateSettings(settings: SupernotePluginSettings) {
+		this.settings = settings;
+		this.llmService.updateSettings(settings);
 	}
 
 	async writeMarkdownFile(file: TFile, sn: SupernoteX, imgs: TFile[] | null) {
@@ -176,6 +188,124 @@ class VaultWriter {
 		}
 
 		this.app.vault.create(filename, content);
+	}
+	
+	/**
+	 * Write markdown file using AI transcriptions
+	 */
+	async writeMarkdownFileWithAI(file: TFile, sn: SupernoteX, imgs: TFile[] | null, transcriptions: any[]) {
+		let content = '';
+
+		// Generate a non-conflicting filename
+		let filename = `${file.parent?.path}/${file.basename}-ai.md`;
+		let i = 0;
+		while (this.app.vault.getFileByPath(filename) !== null) {
+			filename = `${file.parent?.path}/${file.basename}-ai-${++i}.md`;
+		}
+
+		content = this.app.fileManager.generateMarkdownLink(file, filename);
+		content += '\n';
+		content += `*Transcribed with ${this.settings.selectedLLMProvider} (${this.settings.selectedModel})*\n\n`;
+
+		for (let i = 0; i < sn.pages.length; i++) {
+			content += `## Page ${i + 1}\n\n`;
+			
+			// Use AI transcription if available, fallback to original OCR
+			const transcription = transcriptions[i];
+			if (transcription && transcription.text && !transcription.metadata?.error) {
+				content += `${transcription.text}\n`;
+			} else if (sn.pages[i].text !== undefined && sn.pages[i].text.length > 0) {
+				content += `${processSupernoteText(sn.pages[i].text, this.settings)}\n`;
+				content += `\n*Note: AI transcription failed, using built-in OCR*\n`;
+			} else {
+				content += `*No text detected*\n`;
+			}
+			
+			if (imgs) {
+				let subpath = '';
+				if (this.settings.invertColorsWhenDark) {
+					subpath = '#supernote-invert-dark';
+				}
+
+				const link = this.app.fileManager.generateMarkdownLink(imgs[i], filename, subpath);
+				content += `${link}\n`;
+			}
+		}
+		
+		// Add transcription metadata
+		content += `\n---\n\n`;
+		content += `**Transcription Details**:\n`;
+		content += `- Provider: ${this.settings.selectedLLMProvider}\n`;
+		content += `- Model: ${this.settings.selectedModel}\n`;
+		content += `- Generated: ${new Date().toISOString()}\n`;
+		
+		const successCount = transcriptions.filter(t => t && t.text && !t.metadata?.error).length;
+		content += `- Success rate: ${successCount}/${transcriptions.length} pages\n`;
+		
+		if (this.settings.enableCostEstimates) {
+			const totalCost = transcriptions.reduce((sum, t) => sum + (t?.estimatedCost || 0), 0);
+			if (totalCost > 0) {
+				content += `- Estimated cost: $${totalCost.toFixed(4)}\n`;
+			}
+		}
+
+		this.app.vault.create(filename, content);
+		return filename;
+	}
+	
+	/**
+	 * Attach note files with AI transcription option
+	 */
+	async attachNoteFilesWithAI(file: TFile) {
+		const note = await this.app.vault.readBinary(file);
+		let sn = new SupernoteX(new Uint8Array(note));
+
+		// Generate images
+		const imgs = await this.writeImageFiles(file, sn);
+		
+		// Check if AI transcription is enabled and configured
+		if (this.settings.enableLLMTranscription && this.llmService.isAnyProviderConfigured()) {
+			try {
+				// Convert images to data URLs for transcription
+				const imageDataUrls: string[] = [];
+				const converter = new ImageConverter();
+				
+				try {
+					const dataUrls = await converter.convertToImages(sn);
+					imageDataUrls.push(...dataUrls);
+				} finally {
+					converter.terminate();
+				}
+				
+				// Prepare data for batch transcription
+				const imageData = imageDataUrls.map((dataUrl, index) => ({
+					dataUrl,
+					pageNumber: index + 1
+				}));
+				
+				// Perform AI transcription
+				new Notice('Starting AI transcription...', 2000);
+				const transcriptions = await this.llmService.transcribeImages(imageData);
+				
+				// Write markdown with AI transcriptions
+				const aiFilename = await this.writeMarkdownFileWithAI(file, sn, imgs, transcriptions);
+				
+				// Also write regular markdown as backup
+				this.writeMarkdownFile(file, sn, imgs);
+				
+				new Notice(`Files attached with AI transcription: ${aiFilename}`);
+				
+			} catch (error) {
+				console.error('AI transcription failed:', error);
+				new Notice(`AI transcription failed: ${error.message}. Creating regular markdown instead.`);
+				
+				// Fallback to regular markdown
+				this.writeMarkdownFile(file, sn, imgs);
+			}
+		} else {
+			// Regular markdown without AI
+			this.writeMarkdownFile(file, sn, imgs);
+		}
 	}
 
 	async writeImageFiles(file: TFile, sn: SupernoteX): Promise<TFile[]> {
@@ -263,9 +393,12 @@ export const VIEW_TYPE_SUPERNOTE = "supernote-view";
 export class SupernoteView extends FileView {
 	file: TFile;
 	settings: SupernotePluginSettings;
+	private llmService: LLMService;
+	
 	constructor(leaf: WorkspaceLeaf, settings: SupernotePluginSettings) {
 		super(leaf);
 		this.settings = settings;
+		this.llmService = new LLMService(settings);
 	}
 
 	getViewType() {
@@ -323,6 +456,18 @@ export class SupernoteView extends FileView {
 			exportPDFBtn.addEventListener("click", async () => {
 				vw.exportToPDF(file);
 			});
+			
+			// Add AI transcription buttons if enabled
+			if (this.settings.enableLLMTranscription && this.llmService.isAnyProviderConfigured()) {
+				const transcribeAllBtn = container.createEl("p").createEl("button", {
+					text: "Transcribe all pages with AI",
+					cls: "mod-cta",
+				});
+
+				transcribeAllBtn.addEventListener("click", async () => {
+					await this.transcribeAllPages(file, sn, images);
+				});
+			}
 		}
 
 		if (images.length > 1 && this.settings.showTOC) {
@@ -392,11 +537,291 @@ export class SupernoteView extends FileView {
 					const buffer = dataUrlToBuffer(imageDataUrl);
 					await this.app.vault.createBinary(filename, buffer);
 				});
+				
+				// Add AI transcription button for individual pages
+				if (this.settings.enableLLMTranscription && this.llmService.isAnyProviderConfigured()) {
+					const transcribeButton = pageContainer.createEl("button", {
+						text: "Transcribe with AI",
+						cls: "mod-cta",
+					});
+
+					transcribeButton.addEventListener("click", async () => {
+						await this.transcribePage(i + 1, imageDataUrl, pageContainer);
+					});
+				}
 			}
 		}
 	}
 
 	async onClose() { }
+	
+	/**
+	 * Transcribe a single page with AI
+	 */
+	private async transcribePage(pageNumber: number, imageDataUrl: string, pageContainer: HTMLElement) {
+		console.log(`Starting transcription for page ${pageNumber}`);
+		
+		try {
+			// Validate configuration first
+			const validation = this.llmService.validateConfiguration();
+			if (!validation.isValid) {
+				throw new Error(`Configuration invalid: ${validation.errors.join(', ')}`);
+			}
+			
+			// Show loading state
+			const transcribeButton = pageContainer.querySelector('button:last-child') as HTMLButtonElement;
+			const originalText = transcribeButton.textContent;
+			transcribeButton.textContent = 'Transcribing...';
+			transcribeButton.disabled = true;
+			
+			console.log(`Calling LLM service for page ${pageNumber}...`);
+			
+			// Perform transcription
+			const result = await this.llmService.transcribeImage(imageDataUrl, pageNumber);
+			
+			console.log(`Transcription completed for page ${pageNumber}:`, result);
+			
+			// Restore button first
+			transcribeButton.textContent = originalText;
+			transcribeButton.disabled = false;
+			
+			// Validate result
+			if (!result) {
+				throw new Error('No result returned from transcription service');
+			}
+			
+			// Show transcription modal
+			const modal = new TranscriptionModal(
+				this.app,
+				result,
+				pageNumber,
+				(editedText, replaceDefault) => {
+					if (replaceDefault) {
+						// If user chose to replace default transcription, update the page text only
+						this.replaceDefaultTranscription(pageContainer, editedText);
+					} else {
+						// User accepted the transcription - display it in the AI Transcription box
+						this.displayTranscriptionResult(
+							{ ...result, text: editedText },
+							pageContainer,
+							pageNumber
+						);
+					}
+				},
+				() => {
+					// User cancelled - do nothing
+					console.log('Transcription cancelled by user');
+				}
+			);
+			modal.open();
+			
+		} catch (error) {
+			console.error('Transcription error for page', pageNumber, ':', error);
+			// Show error notification
+			new Notice(`Failed to transcribe page ${pageNumber}: ${error.message}`);
+			
+			// Restore button
+			const transcribeButton = pageContainer.querySelector('button:last-child') as HTMLButtonElement;
+			transcribeButton.textContent = 'Transcribe with AI';
+			transcribeButton.disabled = false;
+		}
+	}
+	
+	/**
+	 * Transcribe all pages with AI
+	 */
+	private async transcribeAllPages(file: TFile, sn: SupernoteX, images: string[]) {
+		// Prepare image data
+		const imageData = images.map((dataUrl, index) => ({
+			dataUrl,
+			pageNumber: index + 1
+		}));
+		
+		// Show batch transcription modal
+		const modal = new BatchTranscriptionModal(
+			this.app,
+			images.length,
+			async (results) => {
+				// User completed the batch transcription
+				await this.createTranscriptionMarkdown(file, sn, results);
+				
+				const successCount = results.filter(r => !r.metadata?.error).length;
+				const totalCost = results.reduce((sum, r) => sum + (r.estimatedCost || 0), 0);
+				
+				let message = `Transcribed ${successCount}/${results.length} pages`;
+				if (this.settings.enableCostEstimates && totalCost > 0) {
+					message += ` (Est. cost: $${totalCost.toFixed(4)})`;
+				}
+				
+				new Notice(message);
+			}
+		);
+		modal.open();
+		
+		// Start the transcription process
+		try {
+			// Perform batch transcription with progress updates
+			const results = await this.llmService.transcribeImages(
+				imageData,
+				(completed, total, latestResult) => {
+					// Update modal progress with the latest result
+					modal.updateProgress(completed, total, latestResult);
+				}
+			);
+			
+			// Complete the modal with all results
+			modal.completeTranscription(results);
+		} catch (error) {
+			console.error('Batch transcription error:', error);
+			new Notice(`Failed to transcribe pages: ${error.message}`);
+			modal.close();
+		}
+	}
+	
+	/**
+	 * Display transcription result in the page container
+	 */
+	private displayTranscriptionResult(result: any, pageContainer: HTMLElement, pageNumber: number) {
+		// Find existing transcription element or create new one
+		let transcriptionEl = pageContainer.querySelector('.ai-transcription');
+		
+		if (!transcriptionEl) {
+			transcriptionEl = pageContainer.createEl('div', {
+				cls: 'ai-transcription'
+			});
+			
+			// Add some basic styling
+			transcriptionEl.setAttr('style', 'margin-top: 10px; padding: 10px; border: 1px solid var(--background-modifier-border); border-radius: 5px; background: var(--background-secondary);');
+		}
+		
+		transcriptionEl.empty();
+		
+		// Add header
+		const header = transcriptionEl.createEl('div', {
+			text: `AI Transcription (${result.provider} - ${result.model})`,
+			cls: 'ai-transcription-header'
+		});
+		header.setAttr('style', 'font-weight: bold; margin-bottom: 5px; font-size: 0.9em; color: var(--text-muted);');
+		
+		// Add transcribed text
+		const textEl = transcriptionEl.createEl('div', {
+			text: result.text || 'No text detected',
+			cls: 'ai-transcription-text'
+		});
+		
+		if (!result.text) {
+			textEl.setAttr('style', 'font-style: italic; color: var(--text-muted);');
+		}
+		
+		// Add metadata if enabled
+		if (this.settings.enableCostEstimates && result.estimatedCost) {
+			const metaEl = transcriptionEl.createEl('div', {
+				text: `Est. cost: $${result.estimatedCost.toFixed(4)} | Time: ${result.processingTime}ms`,
+				cls: 'ai-transcription-meta'
+			});
+			metaEl.setAttr('style', 'font-size: 0.8em; color: var(--text-muted); margin-top: 5px;');
+		}
+		
+		// Add copy button
+		const copyBtn = transcriptionEl.createEl('button', {
+			text: 'Copy',
+			cls: 'ai-transcription-copy-btn'
+		});
+		copyBtn.setAttr('style', 'margin-top: 5px; font-size: 0.8em;');
+		
+		copyBtn.addEventListener('click', async () => {
+			await navigator.clipboard.writeText(result.text);
+			new Notice('Transcription copied to clipboard');
+		});
+	}
+
+	/**
+	 * Replace the default transcription text with AI transcription
+	 */
+	private replaceDefaultTranscription(pageContainer: HTMLElement, newText: string) {
+		const defaultTextEl = pageContainer.querySelector('.page-recognized-text');
+		if (!defaultTextEl) {
+			console.log('No default transcription found to replace');
+			return;
+		}
+
+		// Process the new text the same way the original text was processed
+		const processedText = processSupernoteText(newText, this.settings);
+
+		if (defaultTextEl.tagName.toLowerCase() === 'details') {
+			// Handle collapsed text mode - preserve summary but replace text content
+			const summaryEl = defaultTextEl.querySelector('summary');
+			const summaryText = summaryEl?.textContent || '';
+			
+			// Clear everything and set new text
+			defaultTextEl.textContent = '\n' + processedText;
+			
+			// Re-create the summary element
+			if (summaryText) {
+				const newSummary = defaultTextEl.createEl('summary', { text: summaryText });
+			}
+		} else {
+			// Handle expanded text mode - simple text replacement
+			defaultTextEl.textContent = processedText;
+		}
+
+		console.log('Default transcription replaced with AI transcription');
+		new Notice('Default transcription replaced with AI transcription');
+	}
+	
+	/**
+	 * Create a markdown file with all transcription results
+	 */
+	private async createTranscriptionMarkdown(file: TFile, sn: SupernoteX, results: any[]) {
+		let content = '';
+		
+		// Generate filename
+		let filename = `${file.parent?.path}/${file.basename}-ai-transcription.md`;
+		let i = 0;
+		while (this.app.vault.getFileByPath(filename) !== null) {
+			filename = `${file.parent?.path}/${file.basename}-ai-transcription-${++i}.md`;
+		}
+		
+		// Add header
+		content += `# AI Transcription of ${file.name}\n\n`;
+		content += `**Source**: ${this.app.fileManager.generateMarkdownLink(file, filename)}\n`;
+		content += `**Provider**: ${this.settings.selectedLLMProvider}\n`;
+		content += `**Model**: ${this.settings.selectedModel}\n`;
+		content += `**Generated**: ${new Date().toISOString()}\n\n`;
+		
+		// Add each page
+		for (let i = 0; i < results.length; i++) {
+			const result = results[i];
+			const pageNumber = result.metadata?.pageNumber || i + 1;
+			
+			content += `## Page ${pageNumber}\n\n`;
+			
+			if (result.metadata?.error) {
+				content += `*Error: ${result.metadata.error}*\n\n`;
+			} else if (result.text) {
+				content += `${result.text}\n\n`;
+			} else {
+				content += `*No text detected*\n\n`;
+			}
+		}
+		
+		// Add footer with statistics
+		const successCount = results.filter(r => !r.metadata?.error).length;
+		const totalCost = results.reduce((sum, r) => sum + (r.estimatedCost || 0), 0);
+		
+		content += `---\n\n`;
+		content += `**Statistics**:\n`;
+		content += `- Successfully transcribed: ${successCount}/${results.length} pages\n`;
+		if (this.settings.enableCostEstimates && totalCost > 0) {
+			content += `- Estimated cost: $${totalCost.toFixed(4)}\n`;
+		}
+		
+		// Create the file
+		await this.app.vault.create(filename, content);
+		
+		// Show notification with link
+		new Notice(`Transcription saved to ${filename}`);
+	}
 }
 
 export default class SupernotePlugin extends Plugin {
@@ -497,6 +922,33 @@ export default class SupernotePlugin extends Plugin {
 				return false;
 			},
 		});
+		
+		// Add AI transcription command
+		this.addCommand({
+			id: 'export-supernote-note-with-ai',
+			name: 'Export this Supernote note with AI transcription',
+			checkCallback: (checking: boolean) => {
+				const file = this.app.workspace.getActiveFile();
+				const ext = file?.extension;
+
+				if (ext === "note" && this.settings.enableLLMTranscription) {
+					if (checking) {
+						return true;
+					}
+					try {
+						if (!file) {
+							throw new Error("No file to attach");
+						}
+						vw.attachNoteFilesWithAI(file);
+					} catch (err: any) {
+						new ErrorModal(this.app, err).open();
+					}
+					return true;
+				}
+
+				return false;
+			},
+		});
 
 		this.addCommand({
 			id: 'export-supernote-note-as-pdf',
@@ -584,6 +1036,8 @@ export default class SupernotePlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
+		// Update VaultWriter settings when settings change
+		vw.updateSettings(this.settings);
 	}
 }
 
