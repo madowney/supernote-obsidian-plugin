@@ -335,12 +335,127 @@ class VaultWriter {
 		this.writeMarkdownFile(file, sn, null);
 	}
 
+	/**
+	 * Attach markdown file with AI transcriptions
+	 */
+	async attachMarkdownFileWithTranscriptions(file: TFile, transcriptions: any[]) {
+		const note = await this.app.vault.readBinary(file);
+		let sn = new SupernoteX(new Uint8Array(note));
+
+		// Use the AI transcription method similar to writeMarkdownFileWithAI
+		// but without images
+		let content = '';
+
+		// Generate a non-conflicting filename
+		let filename = `${file.parent?.path}/${file.basename}.md`;
+		let i = 0;
+		while (this.app.vault.getFileByPath(filename) !== null) {
+			filename = `${file.parent?.path}/${file.basename} ${++i}.md`;
+		}
+
+		content = this.app.fileManager.generateMarkdownLink(file, filename);
+		content += '\n';
+		
+		// Add note about AI transcription if any pages were transcribed
+		if (transcriptions.length > 0) {
+			const providers = [...new Set(transcriptions.map(t => t.provider))].join(', ');
+			content += `*Includes AI transcriptions from: ${providers}*\n\n`;
+		}
+
+		for (let i = 0; i < sn.pages.length; i++) {
+			content += `## Page ${i + 1}\n\n`;
+			
+			// Check if we have an AI transcription for this page
+			const transcription = transcriptions.find(t => t.pageNumber === i + 1);
+			
+			if (transcription && transcription.text) {
+				// Use AI transcription
+				content += `${transcription.text}\n`;
+				if (transcription.provider !== 'unknown') {
+					content += `\n*AI transcribed by ${transcription.provider} (${transcription.model})*\n`;
+				}
+			} else if (sn.pages[i].text !== undefined && sn.pages[i].text.length > 0) {
+				// Fall back to original OCR
+				content += `${processSupernoteText(sn.pages[i].text, this.settings)}\n`;
+			} else {
+				content += `*No text detected*\n`;
+			}
+		}
+
+		await this.app.vault.create(filename, content);
+		new Notice(`Markdown file created with AI transcriptions: ${filename}`);
+	}
+
 	async attachNoteFiles(file: TFile) {
 		const note = await this.app.vault.readBinary(file);
 		let sn = new SupernoteX(new Uint8Array(note));
 
 		const imgs = await this.writeImageFiles(file, sn);
 		this.writeMarkdownFile(file, sn, imgs);
+	}
+
+	/**
+	 * Attach markdown and image files with AI transcriptions
+	 */
+	async attachNoteFilesWithTranscriptions(file: TFile, transcriptions: any[]) {
+		const note = await this.app.vault.readBinary(file);
+		let sn = new SupernoteX(new Uint8Array(note));
+
+		// First create the image files
+		const imgs = await this.writeImageFiles(file, sn);
+		
+		// Then create markdown with AI transcriptions
+		let content = '';
+
+		// Generate a non-conflicting filename
+		let filename = `${file.parent?.path}/${file.basename}.md`;
+		let i = 0;
+		while (this.app.vault.getFileByPath(filename) !== null) {
+			filename = `${file.parent?.path}/${file.basename} ${++i}.md`;
+		}
+
+		content = this.app.fileManager.generateMarkdownLink(file, filename);
+		content += '\n';
+		
+		// Add note about AI transcription if any pages were transcribed
+		if (transcriptions.length > 0) {
+			const providers = [...new Set(transcriptions.map(t => t.provider))].join(', ');
+			content += `*Includes AI transcriptions from: ${providers}*\n\n`;
+		}
+
+		for (let i = 0; i < sn.pages.length; i++) {
+			content += `## Page ${i + 1}\n\n`;
+			
+			// Check if we have an AI transcription for this page
+			const transcription = transcriptions.find(t => t.pageNumber === i + 1);
+			
+			if (transcription && transcription.text) {
+				// Use AI transcription
+				content += `${transcription.text}\n`;
+				if (transcription.provider !== 'unknown') {
+					content += `\n*AI transcribed by ${transcription.provider} (${transcription.model})*\n`;
+				}
+			} else if (sn.pages[i].text !== undefined && sn.pages[i].text.length > 0) {
+				// Fall back to original OCR
+				content += `${processSupernoteText(sn.pages[i].text, this.settings)}\n`;
+			} else {
+				content += `*No text detected*\n`;
+			}
+			
+			// Add image link
+			if (imgs && imgs[i]) {
+				let subpath = '';
+				if (this.settings.invertColorsWhenDark) {
+					subpath = '#supernote-invert-dark';
+				}
+
+				const link = this.app.fileManager.generateMarkdownLink(imgs[i], filename, subpath);
+				content += `${link}\n`;
+			}
+		}
+
+		await this.app.vault.create(filename, content);
+		new Notice(`Markdown file created with AI transcriptions and images: ${filename}`);
 	}
 
 	async exportToPDF(file: TFile) {
@@ -436,7 +551,15 @@ export class SupernoteView extends FileView {
 			});
 
 			exportNoteBtn.addEventListener("click", async () => {
-				vw.attachMarkdownFile(file);
+				// Gather AI transcriptions from the DOM if available
+				const transcriptions = this.gatherAITranscriptions(container as HTMLElement);
+				if (transcriptions.length > 0) {
+					// Use new method that supports AI transcriptions
+					await vw.attachMarkdownFileWithTranscriptions(file, transcriptions);
+				} else {
+					// Fall back to original method
+					vw.attachMarkdownFile(file);
+				}
 			});
 
 			const exportAllBtn = container.createEl("p").createEl("button", {
@@ -445,7 +568,15 @@ export class SupernoteView extends FileView {
 			});
 
 			exportAllBtn.addEventListener("click", async () => {
-				vw.attachNoteFiles(file);
+				// Gather AI transcriptions from the DOM if available
+				const transcriptions = this.gatherAITranscriptions(container as HTMLElement);
+				if (transcriptions.length > 0) {
+					// Use new method that supports AI transcriptions
+					await vw.attachNoteFilesWithTranscriptions(file, transcriptions);
+				} else {
+					// Fall back to original method
+					vw.attachNoteFiles(file);
+				}
 			});
 
 			const exportPDFBtn = container.createEl("p").createEl("button", {
@@ -769,6 +900,45 @@ export class SupernoteView extends FileView {
 		new Notice('Default transcription replaced with AI transcription');
 	}
 	
+	/**
+	 * Gather AI transcriptions from the DOM
+	 */
+	private gatherAITranscriptions(container: HTMLElement): any[] {
+		const transcriptions: any[] = [];
+		const pageContainers = container.querySelectorAll('.page-container');
+		
+		pageContainers.forEach((pageContainer, index) => {
+			const aiTranscriptionEl = pageContainer.querySelector('.ai-transcription');
+			if (aiTranscriptionEl) {
+				const textEl = aiTranscriptionEl.querySelector('.ai-transcription-text') as HTMLElement;
+				const headerEl = aiTranscriptionEl.querySelector('.ai-transcription-header') as HTMLElement;
+				
+				if (textEl && textEl.textContent) {
+					// Extract provider and model from header if available
+					let provider = 'unknown';
+					let model = 'unknown';
+					if (headerEl && headerEl.textContent) {
+						const match = headerEl.textContent.match(/AI Transcription \(([^-]+) - ([^)]+)\)/);
+						if (match) {
+							provider = match[1].trim();
+							model = match[2].trim();
+						}
+					}
+					
+					transcriptions.push({
+						pageNumber: index + 1,
+						text: textEl.textContent,
+						provider: provider,
+						model: model,
+						metadata: { pageNumber: index + 1 }
+					});
+				}
+			}
+		});
+		
+		return transcriptions;
+	}
+
 	/**
 	 * Create a markdown file with all transcription results
 	 */
