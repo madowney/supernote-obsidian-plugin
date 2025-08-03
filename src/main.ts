@@ -459,46 +459,63 @@ class VaultWriter {
 	}
 
 	async exportToPDF(file: TFile) {
-		const note = await this.app.vault.readBinary(file);
-		let sn = new SupernoteX(new Uint8Array(note));
-
-		// Create PDF document
-		const pdf = new jsPDF({
-			orientation: 'portrait',
-			unit: 'px',
-			format: [sn.pageWidth, sn.pageHeight] // A4 size in pixels
-		});
-
-		// Convert note pages to images
-		const converter = new ImageConverter();
-		let images: string[] = [];
 		try {
-			images = await converter.convertToImages(sn);
-		} finally {
-			converter.terminate();
-		}
+			const note = await this.app.vault.readBinary(file);
+			let sn = new SupernoteX(new Uint8Array(note));
 
-		// Add each page to PDF
-		for (let i = 0; i < images.length; i++) {
-			if (i > 0) {
-				pdf.addPage();
+			if (!sn.pages || sn.pages.length === 0) {
+				throw new Error('No pages found in Supernote file');
 			}
 
-			if (sn.pages[i].text !== undefined && sn.pages[i].text.length > 0) {
-				pdf.setFontSize(100);
-				pdf.setTextColor(0, 0, 0, 0); // Transparent text
-				pdf.text(processSupernoteText(sn.pages[i].text, this.settings), 20, 20, { maxWidth: sn.pageWidth });
-				pdf.setTextColor(0, 0, 0, 1);
+			// Create PDF document
+			const pdf = new jsPDF({
+				orientation: 'portrait',
+				unit: 'px',
+				format: [sn.pageWidth, sn.pageHeight]
+			});
+
+			// Convert note pages to images
+			const converter = new ImageConverter();
+			let images: string[] = [];
+			try {
+				images = await converter.convertToImages(sn);
+				
+				if (images.length === 0) {
+					throw new Error('Failed to convert pages to images');
+				}
+			} finally {
+				converter.terminate();
 			}
 
-			// Add image first
-			pdf.addImage(images[i], 'PNG', 0, 0, sn.pageWidth, sn.pageHeight);
-		}
+			// Add each page to PDF
+			for (let i = 0; i < images.length; i++) {
+				if (i > 0) {
+					pdf.addPage();
+				}
 
-		// Generate filename and save
-		let filename = await this.app.fileManager.getAvailablePathForAttachment(`${file.basename}.pdf`);
-		const pdfOutput = pdf.output('arraybuffer');
-		await this.app.vault.createBinary(filename, pdfOutput);
+				// Add searchable text layer (invisible)
+				if (sn.pages[i].text !== undefined && sn.pages[i].text.length > 0) {
+					pdf.setFontSize(10);
+					pdf.setTextColor(0, 0, 0, 0); // Transparent text
+					const processedText = processSupernoteText(sn.pages[i].text, this.settings);
+					pdf.text(processedText, 20, 20, { maxWidth: sn.pageWidth - 40 });
+					pdf.setTextColor(0, 0, 0, 1); // Reset to visible
+				}
+
+				// Add the page image
+				pdf.addImage(images[i], 'PNG', 0, 0, sn.pageWidth, sn.pageHeight);
+			}
+
+			// Generate filename and save
+			let filename = await this.app.fileManager.getAvailablePathForAttachment(`${file.basename}.pdf`);
+			const pdfOutput = pdf.output('arraybuffer');
+			await this.app.vault.createBinary(filename, pdfOutput);
+			
+			return filename; // Return filename for success notification
+		} catch (error) {
+			console.error('PDF export error:', error);
+			throw new Error(`PDF export failed: ${error.message}`);
+		}
 	}
 }
 
@@ -585,7 +602,14 @@ export class SupernoteView extends FileView {
 			});
 
 			exportPDFBtn.addEventListener("click", async () => {
-				vw.exportToPDF(file);
+				try {
+					new Notice('Creating PDF...', 2000);
+					const filename = await vw.exportToPDF(file);
+					new Notice(`PDF created successfully: ${filename}`);
+				} catch (error) {
+					console.error('PDF export failed:', error);
+					new Notice(`Failed to create PDF: ${error.message}`);
+				}
 			});
 			
 			// Add AI transcription buttons if enabled
