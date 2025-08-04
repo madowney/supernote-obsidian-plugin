@@ -51,7 +51,7 @@ export const DEFAULT_SETTINGS: SupernotePluginSettings = {
     selectedLLMProvider: 'gemini',
     selectedModel: 'gemini-2.0-flash-exp',
     convertAllCapsToMixedCase: false,
-    llmTranscriptionPrompt: 'Transcribe the handwritten text in this image accurately. Return only the transcribed text without any formatting or explanations.',
+    llmTranscriptionPrompt: 'Transcribe the handwritten text in this image accurately. Return only the transcribed text without explanations.',
     maxImageSizeForLLM: 1600, // Max dimension in pixels
     enableCostEstimates: true,
 }

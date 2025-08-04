@@ -367,24 +367,28 @@ class VaultWriter {
 			// Get transcription data for this page
 			const pageData = transcriptionData.find(t => t.pageNumber === i + 1);
 			
-			if (pageData && pageData.hasAITranscription) {
-				// Case 1: AI transcription exists separately (not replaced)
-				if (pageData.aiText && pageData.originalText && pageData.aiText !== pageData.originalText) {
-					// Both exist and are different - include both
+			if (pageData && (pageData.hasAITranscription || pageData.isAIReplaced)) {
+				// Case 1: AI replaced the original text (user checked "Replace default transcription")
+				if (pageData.isAIReplaced && pageData.aiText) {
+					// Only show AI text since user chose to replace
+					content += `${pageData.aiText}\n`;
+					content += `\n*AI transcribed (replaced original)*\n`;
+				}
+				// Case 2: AI transcription exists separately (user didn't check "Replace default transcription")
+				else if (pageData.hasAITranscription && pageData.aiText && pageData.originalText) {
+					// Show both original and AI text
 					content += `### Original Transcription\n${pageData.originalText}\n\n`;
 					content += `### AI Transcription\n${pageData.aiText}\n`;
 					if (pageData.aiProvider) {
 						content += `\n*AI transcribed by ${pageData.aiProvider} (${pageData.aiModel})*\n`;
 					}
-				} else if (pageData.aiText) {
-					// Only AI text (either replaced original or no original existed)
+				}
+				// Case 3: Only AI text exists (no original)
+				else if (pageData.aiText) {
 					content += `${pageData.aiText}\n`;
 					if (pageData.aiProvider) {
 						content += `\n*AI transcribed by ${pageData.aiProvider} (${pageData.aiModel})*\n`;
 					}
-				} else if (pageData.originalText) {
-					// Only original text
-					content += `${pageData.originalText}\n`;
 				}
 			} else if (pageData && pageData.originalText) {
 				// No AI transcription, use original
@@ -445,24 +449,28 @@ class VaultWriter {
 			// Get transcription data for this page
 			const pageData = transcriptionData.find(t => t.pageNumber === i + 1);
 			
-			if (pageData && pageData.hasAITranscription) {
-				// Case 1: AI transcription exists separately (not replaced)
-				if (pageData.aiText && pageData.originalText && pageData.aiText !== pageData.originalText) {
-					// Both exist and are different - include both
+			if (pageData && (pageData.hasAITranscription || pageData.isAIReplaced)) {
+				// Case 1: AI replaced the original text (user checked "Replace default transcription")
+				if (pageData.isAIReplaced && pageData.aiText) {
+					// Only show AI text since user chose to replace
+					content += `${pageData.aiText}\n`;
+					content += `\n*AI transcribed (replaced original)*\n`;
+				}
+				// Case 2: AI transcription exists separately (user didn't check "Replace default transcription")
+				else if (pageData.hasAITranscription && pageData.aiText && pageData.originalText) {
+					// Show both original and AI text
 					content += `### Original Transcription\n${pageData.originalText}\n\n`;
 					content += `### AI Transcription\n${pageData.aiText}\n`;
 					if (pageData.aiProvider) {
 						content += `\n*AI transcribed by ${pageData.aiProvider} (${pageData.aiModel})*\n`;
 					}
-				} else if (pageData.aiText) {
-					// Only AI text (either replaced original or no original existed)
+				}
+				// Case 3: Only AI text exists (no original)
+				else if (pageData.aiText) {
 					content += `${pageData.aiText}\n`;
 					if (pageData.aiProvider) {
 						content += `\n*AI transcribed by ${pageData.aiProvider} (${pageData.aiModel})*\n`;
 					}
-				} else if (pageData.originalText) {
-					// Only original text
-					content += `${pageData.originalText}\n`;
 				}
 			} else if (pageData && pageData.originalText) {
 				// No AI transcription, use original
@@ -600,16 +608,29 @@ export class SupernoteView extends FileView {
 			});
 
 			exportNoteBtn.addEventListener("click", async () => {
-				// Gather transcription data from the DOM
-				const transcriptionData = this.gatherTranscriptionData(container as HTMLElement);
-				const hasAnyAI = transcriptionData.some(t => t.hasAITranscription);
-				
-				if (hasAnyAI) {
-					// Use new method that supports AI transcriptions
-					await vw.attachMarkdownFileWithTranscriptions(file, transcriptionData);
-				} else {
-					// Fall back to original method
-					vw.attachMarkdownFile(file);
+				console.log('=== DEBUG: Attach markdown to vault button clicked ===');
+				try {
+					// Get the SupernoteX object to access original text
+					const note = await this.app.vault.readBinary(file);
+					const sn = new SupernoteX(new Uint8Array(note));
+					
+					// Gather transcription data from the DOM
+					const transcriptionData = this.gatherTranscriptionData(container as HTMLElement, sn);
+					const hasAnyAI = transcriptionData.some(t => t.hasAITranscription || t.isAIReplaced);
+					console.log('=== DEBUG: Has AI transcriptions:', hasAnyAI);
+					
+					if (hasAnyAI) {
+						console.log('=== DEBUG: Using AI transcription method');
+						// Use new method that supports AI transcriptions
+						await vw.attachMarkdownFileWithTranscriptions(file, transcriptionData);
+					} else {
+						console.log('=== DEBUG: Using original method (no AI)');
+						// Fall back to original method
+						vw.attachMarkdownFile(file);
+					}
+				} catch (error) {
+					console.error('=== DEBUG: Error in exportNoteBtn click handler:', error);
+					new Notice(`Error creating markdown: ${error.message}`);
 				}
 			});
 
@@ -619,16 +640,29 @@ export class SupernoteView extends FileView {
 			});
 
 			exportAllBtn.addEventListener("click", async () => {
-				// Gather transcription data from the DOM
-				const transcriptionData = this.gatherTranscriptionData(container as HTMLElement);
-				const hasAnyAI = transcriptionData.some(t => t.hasAITranscription);
-				
-				if (hasAnyAI) {
-					// Use new method that supports AI transcriptions
-					await vw.attachNoteFilesWithTranscriptions(file, transcriptionData);
-				} else {
-					// Fall back to original method
-					vw.attachNoteFiles(file);
+				console.log('=== DEBUG: Attach markdown and images button clicked ===');
+				try {
+					// Get the SupernoteX object to access original text
+					const note = await this.app.vault.readBinary(file);
+					const sn = new SupernoteX(new Uint8Array(note));
+					
+					// Gather transcription data from the DOM
+					const transcriptionData = this.gatherTranscriptionData(container as HTMLElement, sn);
+					const hasAnyAI = transcriptionData.some(t => t.hasAITranscription || t.isAIReplaced);
+					console.log('=== DEBUG: Has AI transcriptions:', hasAnyAI);
+					
+					if (hasAnyAI) {
+						console.log('=== DEBUG: Using AI transcription method');
+						// Use new method that supports AI transcriptions
+						await vw.attachNoteFilesWithTranscriptions(file, transcriptionData);
+					} else {
+						console.log('=== DEBUG: Using original method (no AI)');
+						// Fall back to original method
+						vw.attachNoteFiles(file);
+					}
+				} catch (error) {
+					console.error('=== DEBUG: Error in exportAllBtn click handler:', error);
+					new Notice(`Error creating markdown: ${error.message}`);
 				}
 			});
 
@@ -955,6 +989,9 @@ export class SupernoteView extends FileView {
 			// Handle expanded text mode - simple text replacement
 			defaultTextEl.textContent = processedText;
 		}
+		
+		// Mark this element as having AI-replaced text
+		defaultTextEl.setAttribute('data-ai-replaced', 'true');
 
 		console.log('Default transcription replaced with AI transcription');
 		new Notice('Default transcription replaced with AI transcription');
@@ -963,25 +1000,42 @@ export class SupernoteView extends FileView {
 	/**
 	 * Gather transcription data from the DOM
 	 */
-	private gatherTranscriptionData(container: HTMLElement): any[] {
+	private gatherTranscriptionData(container: HTMLElement, sn?: SupernoteX): any[] {
+		console.log('=== DEBUG: Starting gatherTranscriptionData ===');
 		const transcriptions: any[] = [];
 		const pageContainers = container.querySelectorAll('.page-container');
+		console.log(`Found ${pageContainers.length} page containers`);
 		
 		pageContainers.forEach((pageContainer, index) => {
+			console.log(`Processing page ${index + 1}`);
+			
 			const pageData: any = {
 				pageNumber: index + 1,
 				hasAITranscription: false,
+				isAIReplaced: false,
 				originalText: null,
+				supernoteOriginalText: null,
 				aiText: null,
 				aiProvider: null,
 				aiModel: null
 			};
 			
-			// Check for AI transcription box
+			// Get original Supernote text from file if available
+			if (sn && sn.pages[index] && sn.pages[index].text) {
+				pageData.supernoteOriginalText = processSupernoteText(sn.pages[index].text, this.settings);
+				console.log(`Page ${index + 1}: Supernote original text:`, pageData.supernoteOriginalText.substring(0, 100));
+			}
+			
+			// Check for AI transcription box (not replaced scenario)
 			const aiTranscriptionEl = pageContainer.querySelector('.ai-transcription');
+			console.log(`Page ${index + 1}: AI transcription element found:`, !!aiTranscriptionEl);
+			
 			if (aiTranscriptionEl) {
 				const textEl = aiTranscriptionEl.querySelector('.ai-transcription-text') as HTMLElement;
 				const headerEl = aiTranscriptionEl.querySelector('.ai-transcription-header') as HTMLElement;
+				
+				console.log(`Page ${index + 1}: AI text element found:`, !!textEl);
+				console.log(`Page ${index + 1}: AI text content:`, textEl?.textContent);
 				
 				if (textEl && textEl.textContent) {
 					pageData.hasAITranscription = true;
@@ -1000,13 +1054,30 @@ export class SupernoteView extends FileView {
 			
 			// Get the current displayed text (from the default transcription area)
 			const defaultTextEl = pageContainer.querySelector('.page-recognized-text') as HTMLElement;
+			console.log(`Page ${index + 1}: Default text element found:`, !!defaultTextEl);
+			
+			// Check if this is AI-replaced text
+			const isAIReplaced = defaultTextEl?.getAttribute('data-ai-replaced') === 'true';
+			console.log(`Page ${index + 1}: Is AI replaced:`, isAIReplaced);
+			
 			if (defaultTextEl && defaultTextEl.textContent) {
 				pageData.originalText = defaultTextEl.textContent.trim();
+				console.log(`Page ${index + 1}: Current displayed text:`, pageData.originalText.substring(0, 100));
+				
+				if (isAIReplaced) {
+					pageData.isAIReplaced = true;
+					// The current text is AI text, not original
+					pageData.aiText = pageData.originalText;
+					// The original text comes from the Supernote file
+					pageData.originalText = pageData.supernoteOriginalText;
+				}
 			}
 			
+			console.log(`Page ${index + 1}: Final data:`, pageData);
 			transcriptions.push(pageData);
 		});
 		
+		console.log('=== DEBUG: Final transcription data ===', transcriptions);
 		return transcriptions;
 	}
 
